@@ -18,19 +18,33 @@ naming and the gripper state, and does the trajectory and servo math.
 Paused-clock semantics: **one incoming command message = one sim step**;
 a trajectory/gripper goal advances the world by the sim time it takes.
 Commands serialize through the sim thread in arrival order.
+
+Free-running clock (fork addition, ``protocol.clock.mode: free_running``;
+see ``freerun.py``): commands no longer step the world. They set the
+arm's target, and the sim-owner loop calls ``free_tick`` once per due
+control step: a trajectory advances one point per tick, a twist holds
+for ``TWIST_HOLD_S`` after its last message, a newer trajectory or twist
+replaces the running one, and with no command the arm holds its last
+target. Single-arm machines without a mobile base only.
 """
 
 from __future__ import annotations
 
+import sys
+import threading
+
 import numpy as np
 from control_msgs.action import FollowJointTrajectory, GripperCommand
 from geometry_msgs.msg import TwistStamped
-from rclpy.action import ActionServer
+from rclpy.action import ActionServer, CancelResponse
+from rclpy.callback_groups import ReentrantCallbackGroup
 
 from .arms import arm_specs, closes
 from .joints import build_joint_map
 
 _FD_EPS = 1e-6  # finite-difference step for the jacobian
+TWIST_HOLD_S = 0.2  # free-running: a twist drives this long after its last message
+_WAIT_POLL_S = 0.02  # free-running: how often a waiting goal checks for cancel
 
 
 class _ArmUnit:
@@ -51,6 +65,13 @@ class _ArmUnit:
 
     def open_ports(self, node) -> None:
         owner, ports = self.owner, self.ports
+        # Free-running goals wait while the world runs, and a newer goal
+        # must be able to arrive meanwhile: reentrant callbacks, cancel
+        # accepted. The paused mainline keeps the node's default group.
+        free = owner._clock is not None
+        extra = ({"callback_group": ReentrantCallbackGroup(),
+                  "cancel_callback": lambda _req: CancelResponse.ACCEPT}
+                 if free else {})
         if ports.get("twist"):
             node.create_subscription(
                 TwistStamped, ports["twist"],
@@ -63,16 +84,20 @@ class _ArmUnit:
                 raise ValueError(f"arm {self.label or 0} serves {ports['gripper']} "
                                  "but its gripper declares no open/closed positions")
             ActionServer(node, GripperCommand, ports["gripper"],
-                         lambda gh, a=self: owner._on_gripper_goal(a, gh))
+                         lambda gh, a=self: owner._on_gripper_goal(a, gh), **extra)
         # FollowJointTrajectory (L3): native joint-space tracking.
         if ports.get("trajectory"):
             ActionServer(node, FollowJointTrajectory, ports["trajectory"],
-                         lambda gh, a=self: owner._on_traj_goal(a, gh))
+                         lambda gh, a=self: owner._on_traj_goal(a, gh), **extra)
 
 
 class CommandPorts:
-    def __init__(self, node, engine, cfg: dict, on_step, sim=None):
+    def __init__(self, node, engine, cfg: dict, on_step, sim=None, clock=None):
         self._engine = engine
+        # FreeClock under protocol.clock.mode free_running, else None.
+        self._clock = clock
+        self._free_cmd = None   # the running trajectory/twist (sim thread only)
+        self._free_hold = None  # arm joint targets held between commands
         self._on_step = on_step  # callback: publish sensors after stepping
         self._runner = sim  # Worker: all env access goes through it
 
@@ -87,6 +112,9 @@ class CommandPorts:
         # The engine learns which joints and hand each arm drives, and
         # answers with the controller facts (gripper or not).
         engine.bind_arms([(a.qadrs, a.hand_body) for a in self._arms])
+        if clock is not None and (self._multi or engine.mobile()):
+            raise NotImplementedError("free_running clock: single-arm machines "
+                                      "without a mobile base only")
         for a in self._arms:
             a.has_gripper = engine.has_gripper(a.index)
             a.open_ports(node)
@@ -168,6 +196,9 @@ class CommandPorts:
             self._tick(arm, dq)
             self._on_step()
 
+        if self._clock is not None:
+            self._runner.submit(lambda: self._free_twist(arm, v6), wait=False)
+            return
         self._runner.submit(job, wait=False)
 
     def _on_base_twist(self, msg) -> None:
@@ -248,6 +279,8 @@ class CommandPorts:
 
     def _on_gripper_goal(self, arm: _ArmUnit, goal_handle):
         close = closes(goal_handle.request.command.position, arm.gripper)
+        if self._clock is not None:
+            return self._free_gripper_goal(arm, close, goal_handle)
         self.set_gripper(arm, close)
         goal_handle.succeed()
         result = GripperCommand.Result()
@@ -259,6 +292,8 @@ class CommandPorts:
     def _on_traj_goal(self, arm: _ArmUnit, goal_handle):
         traj = goal_handle.request.trajectory
         result = FollowJointTrajectory.Result()
+        if self._clock is not None:
+            return self._free_traj_goal(arm, goal_handle, traj, result)
         try:
             err = self._runner.submit(
                 lambda: self._exec_traj(arm, traj), wait=True)
@@ -334,3 +369,187 @@ class CommandPorts:
             file=sys.stderr, flush=True,
         )
         return float(np.max(np.abs(err_vec)))
+
+    # ---------------------------------------------------------- free-running
+    # Everything below runs only under protocol.clock.mode free_running.
+    # Methods named _free_* without "goal" run on the sim-owner thread;
+    # the *_goal ones run on executor threads and wait there.
+    def free_start(self, trigger: str) -> bool:
+        """Start the episode (sim thread); False when already started.
+        The arm holds where it stands until a command arrives."""
+        if not self._clock.start(trigger):
+            return False
+        self._free_hold = self._engine.qpos()[self._arms[0].qadrs].copy()
+        self._free_grips = []
+        return True
+
+    def _free_end(self, cmd: dict, status: str) -> None:
+        cmd["status"] = status
+        self._clock.command_end(cmd["id"], status)
+        cmd["done"].set()
+
+    def _free_preempt(self) -> None:
+        """A newer trajectory/twist replaces the running one; the arm
+        holds where it is at this instant."""
+        cmd = self._free_cmd
+        if cmd is None:
+            return
+        self._free_cmd = None
+        self._free_hold = self._engine.qpos()[self._arms[0].qadrs].copy()
+        if cmd["kind"] == "trajectory":
+            qadrs = cmd["qadrs"]
+            cmd["err"] = float(np.max(np.abs(self._engine.qpos()[qadrs] - cmd["qs"][-1])))
+        self._free_end(cmd, "preempted")
+
+    def _free_twist(self, arm: _ArmUnit, v6: np.ndarray) -> None:
+        self.free_start("twist")
+        hold_steps = max(1, round(TWIST_HOLD_S / self._control_dt))
+        cmd = self._free_cmd
+        if cmd is not None and cmd["kind"] == "twist":
+            cmd["v6"], cmd["until"] = v6, self._clock.steps + hold_steps
+            return  # the same stream continues
+        self._free_preempt()
+        self._free_cmd = {"kind": "twist", "v6": v6, "until": self._clock.steps + hold_steps,
+                          "id": self._clock.command_begin("twist"),
+                          "done": threading.Event(), "status": None}
+
+    def _free_traj_register(self, arm: _ArmUnit, traj) -> dict:
+        self.free_start("trajectory")
+        foreign = [n for n in traj.joint_names if n not in arm.arm_names]
+        if foreign:
+            raise ValueError(
+                f"joints {foreign} are not on this arm; this port drives "
+                f"{arm.arm_names}")
+        self._free_preempt()
+        qpos = self._engine.qpos
+        qadrs = np.array([self._jmap[n][0] for n in traj.joint_names])
+        pts = sorted(
+            traj.points,
+            key=lambda p: p.time_from_start.sec + p.time_from_start.nanosec * 1e-9,
+        )
+        times = np.array(
+            [p.time_from_start.sec + p.time_from_start.nanosec * 1e-9 for p in pts]
+        )
+        qs = np.array([p.positions for p in pts])
+        if times[0] > 0:  # implicit start at current configuration
+            times = np.concatenate([[0.0], times])
+            qs = np.vstack([qpos()[qadrs], qs])
+        order = [int(np.where(arm.qadrs == a)[0][0]) for a in qadrs]
+        print(f"[fjt:free] names={list(traj.joint_names)} pts={len(traj.points)} "
+              f"end={float(times[-1]):.3f}s", file=sys.stderr, flush=True)
+        cmd = {"kind": "trajectory", "qadrs": qadrs, "order": order, "times": times,
+               "qs": qs, "t": self._control_dt, "end": float(times[-1]),
+               "settle": self._traj_settle, "err": None,
+               "id": self._clock.command_begin("trajectory"),
+               "done": threading.Event(), "status": None}
+        self._free_cmd = cmd
+        return cmd
+
+    def _free_cancel(self, cmd: dict) -> None:
+        if self._free_cmd is cmd:
+            self._free_cmd = None
+            self._free_hold = self._engine.qpos()[self._arms[0].qadrs].copy()
+            self._free_end(cmd, "canceled")
+
+    def _free_traj_goal(self, arm: _ArmUnit, goal_handle, traj, result):
+        try:
+            cmd = self._runner.submit(lambda: self._free_traj_register(arm, traj), wait=True)
+        except Exception as exc:  # noqa: BLE001
+            goal_handle.abort()
+            result.error_code = FollowJointTrajectory.Result.INVALID_GOAL
+            result.error_string = f"{type(exc).__name__}: {exc}"
+            return result
+        while not cmd["done"].wait(_WAIT_POLL_S):
+            if goal_handle.is_cancel_requested:
+                self._runner.submit(lambda: self._free_cancel(cmd), wait=True)
+        if cmd["status"] == "canceled":
+            goal_handle.canceled()
+            result.error_code = FollowJointTrajectory.Result.SUCCESSFUL
+            result.error_string = "canceled"
+            return result
+        err = cmd["err"]
+        if cmd["status"] == "done" and err <= self._traj_tol_rad:
+            goal_handle.succeed()
+            result.error_code = FollowJointTrajectory.Result.SUCCESSFUL
+        else:
+            goal_handle.abort()
+            result.error_code = FollowJointTrajectory.Result.GOAL_TOLERANCE_VIOLATED
+        prefix = "preempted by a newer command; " if cmd["status"] == "preempted" else ""
+        result.error_string = f"{prefix}final max joint error {err:.4f} rad"
+        return result
+
+    def _free_gripper_goal(self, arm: _ArmUnit, close: bool, goal_handle):
+        def register():
+            self.free_start("gripper")
+            if arm.has_gripper:
+                arm.grip = 1.0 if close else -1.0
+            g = {"kind": "gripper", "until": self._clock.steps + self._settle_steps,
+                 "id": self._clock.command_begin("gripper"),
+                 "done": threading.Event(), "status": None}
+            self._free_grips.append(g)
+            return g
+
+        g = self._runner.submit(register, wait=True)
+        while not g["done"].wait(_WAIT_POLL_S):
+            if goal_handle.is_cancel_requested:
+                def cancel():
+                    if g in self._free_grips:
+                        self._free_grips.remove(g)
+                        self._free_end(g, "canceled")
+                self._runner.submit(cancel, wait=True)
+        result = GripperCommand.Result()
+        if g["status"] == "canceled":
+            goal_handle.canceled()
+        else:
+            goal_handle.succeed()
+        result.reached_goal = g["status"] == "done"
+        result.stalled = False
+        return result
+
+    def free_tick(self) -> None:
+        """One due control step of the free-running world (sim thread):
+        the running command's next target, else hold; then step, account,
+        publish, and close what finished."""
+        arm = self._arms[0]
+        qpos = self._engine.qpos
+        cur = qpos()[arm.qadrs]
+        cmd = self._free_cmd
+        target = self._free_hold
+        finished = None
+        if cmd is not None and cmd["kind"] == "trajectory":
+            target = self._free_hold.copy()
+            times, qs = cmd["times"], cmd["qs"]
+            t = cmd["t"]
+            if t <= cmd["end"]:
+                i = int(np.searchsorted(times, t, side="right")) - 1
+                i = min(i, len(times) - 2)
+                a = min(1.0, max(0.0, (t - times[i]) / max(times[i + 1] - times[i], 1e-9)))
+                target[cmd["order"]] = qs[i] + a * (qs[i + 1] - qs[i])
+                cmd["t"] = t + self._control_dt
+            else:
+                target[cmd["order"]] = qs[-1]
+                cmd["settle"] -= 1
+                if cmd["settle"] <= 0:
+                    finished = cmd
+        elif cmd is not None and cmd["kind"] == "twist":
+            if self._clock.steps < cmd["until"]:
+                jac = self._jacobian(arm)
+                dq, *_ = np.linalg.lstsq(jac, cmd["v6"] * self._control_dt, rcond=1e-3)
+                target = cur + dq
+                self._free_hold = target.copy()
+            else:
+                finished = cmd
+        self._tick(arm, target - cur)
+        self._clock.stepped()
+        if finished is not None:
+            self._free_cmd = None
+            if finished["kind"] == "trajectory":
+                self._free_hold[finished["order"]] = finished["qs"][-1]
+                finished["err"] = float(np.max(np.abs(qpos()[finished["qadrs"]]
+                                                      - finished["qs"][-1])))
+            self._free_end(finished, "done")
+        for g in list(self._free_grips):
+            if self._clock.steps >= g["until"]:
+                self._free_grips.remove(g)
+                self._free_end(g, "done")
+        self._on_step()
