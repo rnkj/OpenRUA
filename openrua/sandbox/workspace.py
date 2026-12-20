@@ -121,6 +121,7 @@ _FIELD_NOTES = {
     "hand_frame": "this arm's hand frame, the link its IK targets",
     "simulation": "how this simulated machine behaves where a real one\nwould not",
     "clock": "paused: the world moves only while a command executes, so\nwaiting changes nothing, objects settle only as commands run,\nand seconds of motion can take minutes of wall time under\nload (a client timeout is not a failed motion); free_running:\nthe world runs with the wall clock",
+    "start_service": "free_running only (std_srvs/srv/Trigger): until this is\ncalled or the first motion command arrives, the world is\npaused and observing changes nothing; from then on it runs\nwith the wall clock, also while you think or read; with no\ncommand the arm holds its last target; a new trajectory or\ntwist replaces the one running",
     "camera_render": "on_demand: a camera renders only while something\nsubscribes, so its topics can appear late; always: every\nframe is rendered",
     "camera_rate_hz": "frames each camera publishes per wall-clock second",
     "trajectory_goal_tolerance_rad": "a FollowJointTrajectory goal succeeds when every\njoint ends within this of its last point, radians",
@@ -196,6 +197,9 @@ def _simulation(cfg: dict, manifest: dict) -> dict:
     m, protocol = cfg.get("machine", {}), cfg.get("protocol", {})
     kinds = {e["kind"] for e in manifest["actuators"]}
     sim = {"clock": protocol.get("clock", {}).get("mode", "paused")}
+    if sim["clock"] == "free_running":
+        # Fork addition: the episode's start (freerun.START_SERVICE).
+        sim["start_service"] = "/episode/start"
     if any(s["kind"] in ("camera", "camera_set") for s in manifest["sensors"]):
         sim["camera_render"] = m.get("cameras", {}).get("render_mode", "on_demand")
         sim["camera_rate_hz"] = m.get("cameras", {}).get("rate_hz", 2.0)
