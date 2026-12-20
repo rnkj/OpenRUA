@@ -508,6 +508,14 @@ def run_trial(cfg, cfg_path, run_dir, task_suite, task_id, seed, operator,
             **({'prompt_file': prompt_file} if prompt_file is not None else {}),
         })
         rec["operator_meta"] = op_meta
+        if cfg.get("protocol", {}).get("clock", {}).get("mode") == "free_running":
+            # Fork addition: the world stops with the operator, so the
+            # step count and the verdict belong to the agent's episode.
+            try:
+                machine.rpc({"cmd": "clock_pause", "reason": "operator_done"}, timeout_s=60.0)
+                rec["clock"] = machine.rpc({"cmd": "clock"}, timeout_s=60.0).get("clock")
+            except Exception as exc:  # noqa: BLE001; telemetry, never the verdict
+                rec["clock"] = {"error": f"{type(exc).__name__}: {exc}"}
         rec["termination"] = op_meta.get("termination", "operator_done")
         rec["success"] = None
         rec["steps_total"] = None

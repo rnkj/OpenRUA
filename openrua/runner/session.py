@@ -341,13 +341,30 @@ def agent_operator(ctx: dict) -> dict:
                                  len(segments), max_suspensions)
         if wait_s is None:
             break
+        free = (ctx.get("cfg") or {}).get("protocol", {}).get("clock", {}).get(
+            "mode") == "free_running"
+        if free:
+            # Fork addition: a free-running world must not run on while
+            # the trial waits out the quota wall.
+            _clock_verb(ctx, "clock_pause", "quota_suspension")
         time.sleep(wait_s)
+        if free:
+            _clock_verb(ctx, "clock_resume", "quota_resumed")
         suspended_s += wait_s
         resumed = True
     summarize(meta, segments, last_quota, active_s, suspended_s, transcript, agent)
     if progress is not None:
         progress({"kind": "done"})   # the agent is gone, whatever it left running
     return meta
+
+
+def _clock_verb(ctx: dict, cmd: str, reason: str) -> None:
+    """Ask the bridge to pause or resume its free-running clock; a
+    failure is logged, never fatal (the suspension proceeds)."""
+    try:
+        ctx["machine"].rpc({"cmd": cmd, "reason": reason}, timeout_s=60.0)
+    except Exception as exc:  # noqa: BLE001
+        print(f"[trial] {cmd} failed: {type(exc).__name__}: {exc}", flush=True)
 
 
 def _line_count(path: Path) -> int:
