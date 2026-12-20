@@ -85,8 +85,9 @@ def main() -> None:
 
     with open(args.config) as f:
         cfg = yaml.safe_load(f)
-    if cfg.get("protocol", {}).get("clock", {}).get("mode", "paused") != "paused":
-        raise NotImplementedError("free-running clock is the sub-experiment switch")
+    clock_mode = cfg.get("protocol", {}).get("clock", {}).get("mode", "paused")
+    if clock_mode not in ("paused", "free_running"):
+        raise ValueError(f"unknown clock mode {clock_mode!r}")
 
     # The main thread creates the env (and its EGL context) and becomes the
     # single sim-owner thread; everything else submits jobs to it.
@@ -105,8 +106,21 @@ def main() -> None:
                          "config written before 0.0.3 must be composed again")
     engine = engines.bind(engine_spec, env, cfg)
 
+    # Free-running clock (fork addition): paced by the loop below, records
+    # beside the resolved config (host side of the mount, never the
+    # sandbox's).
+    clock = None
+    if clock_mode == "free_running":
+        import os
+
+        from .ros.freerun import FreeClock
+
+        clock = FreeClock(engine.control_dt(),
+                          os.path.join(os.path.dirname(os.path.abspath(args.config)),
+                                       "clock.jsonl"))
+
     rclpy.init()
-    node = GraphNode(engine, cfg, sim)
+    node = GraphNode(engine, cfg, sim, clock=clock)
     # The graph re-aligns itself whenever the world is restored under it;
     # simulation only fires the slot, this wiring is the whole coupling.
     arms = cfg["machine"].get("arms") or [{}]
@@ -120,6 +134,18 @@ def main() -> None:
     def _shutdown(_req: dict) -> dict:
         stop["flag"] = True
         return {}
+
+    clock_verbs = {}
+    if clock is not None:
+        # The host pauses the world during a quota suspension and once
+        # the operator is done; ``clock`` reports the totals.
+        clock_verbs = {
+            "clock_pause": lambda req: sim.submit(
+                lambda: clock.pause(str(req.get("reason", "host")))) or {},
+            "clock_resume": lambda req: sim.submit(
+                lambda: clock.resume(str(req.get("reason", "host")))) or {},
+            "clock": lambda _req: {"clock": sim.submit(clock.summary)},
+        }
 
     node.sensors.publish()
 
@@ -164,15 +190,30 @@ def main() -> None:
     # completeness signal, and the preflight can never race a
     # still-warming MoveIt.
     ControlChannel(
-        {**monitor.handlers(), "shutdown": _shutdown},
+        {**monitor.handlers(), **clock_verbs, "shutdown": _shutdown},
         on_eof=lambda: stop.update(flag=True),
         out=ctl_out,
     ).start()
     print("robot ready", file=sys.stderr, flush=True)
     try:
-        while rclpy.ok() and not stop["flag"]:
-            sim.run_pending(timeout=0.1)
+        if clock is None:
+            while rclpy.ok() and not stop["flag"]:
+                sim.run_pending(timeout=0.1)
+        else:
+            # Free-running: a due step goes first, then one queued job
+            # (command, render, verb) without waiting, so jobs progress
+            # even when the world lags; with nothing due, wait for a job
+            # until the next step is due.
+            while rclpy.ok() and not stop["flag"]:
+                if clock.due() > 0:
+                    node.ports.free_tick()
+                    sim.run_pending(timeout=0)
+                    continue
+                sim.run_pending(timeout=min(0.1, clock.seconds_to_next()) or 0.001)
     finally:
+        if clock is not None:
+            clock.event("bridge_exit")
+            clock.flush()
         if moveit_proc is not None:
             moveit_proc.terminate()
         executor.shutdown(timeout_sec=2.0)

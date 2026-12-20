@@ -126,6 +126,13 @@ class LiberoLoader:
             # motion-step budget question vs the VLA protocol's max_steps is a
             # disclosed protocol asymmetry (plan P5 ledger).
             horizon=int(cfg.get("protocol", {}).get("horizon", 10**9)),
+            # Fork addition: under the free-running clock the env must not
+            # render its own camera observations inside every step (two
+            # 640x480 software renders, ~0.13 s, more than one 0.05 s
+            # control step); the bridge renders cameras on its own.
+            **({"use_camera_obs": False}
+               if cfg.get("protocol", {}).get("clock", {}).get("mode") == "free_running"
+               else {}),
         )
         language = _bddl_language(get_libero_path, task)
         # LIBERO-Mem: its predicate advances a subgoal state machine only
