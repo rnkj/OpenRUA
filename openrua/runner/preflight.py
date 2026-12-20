@@ -68,6 +68,12 @@ def build_checks(cfg: dict, agent, *, materials_root: str = '/workspace') -> lis
         checks.append(("clock_topic",
                        f"timeout {_CHECK_TIMEOUT_S} bash -c "
                        "'until ros2 topic list --no-daemon | grep -qx /clock; do sleep 1; done'"))
+    if simulated and cfg.get("protocol", {}).get("clock", {}).get("mode") == "free_running":
+        # Fork addition: the start service the workspace manifest names
+        # must be listed (listing it does not call it).
+        checks.append(("start_service_listed",
+                       f"timeout {_CHECK_TIMEOUT_S} bash -c "
+                       "'until ros2 service list --no-daemon | grep -qx /episode/start; do sleep 1; done'"))
     if m.get("base") or any(a.get("joints") or a.get("gripper") for a in m.get("arms", [])):
         checks.append(("joint_states_flow", _arrives("/joint_states")))
     # Declared frames are a promise: the pixel-to-world tool needs the
